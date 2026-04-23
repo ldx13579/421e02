@@ -2,7 +2,7 @@ from flask import Blueprint, request, jsonify
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from app import db
 from app.models import Like, Favorite, LostItem, User
-from app.utils import handle_db_operation
+from app.utils import handle_db_operation, check_like_rate_limit, check_favorite_rate_limit
 from app.services.message_service import MessageService
 from sqlalchemy import func
 
@@ -17,6 +17,10 @@ ALLOWED_SORT_ORDERS = ['asc', 'desc']
 @handle_db_operation
 def toggle_like(item_id):
     user_id = int(get_jwt_identity())
+    
+    rate_ok, rate_msg = check_like_rate_limit(user_id, item_id)
+    if not rate_ok:
+        return jsonify({'message': rate_msg}), 429
     
     item = LostItem.query.filter_by(id=item_id, is_deleted=False).first()
     if not item:
@@ -112,6 +116,10 @@ def get_my_likes():
 @handle_db_operation
 def toggle_favorite(item_id):
     user_id = int(get_jwt_identity())
+    
+    rate_ok, rate_msg = check_favorite_rate_limit(user_id, item_id)
+    if not rate_ok:
+        return jsonify({'message': rate_msg}), 429
     
     item = LostItem.query.filter_by(id=item_id, is_deleted=False).first()
     if not item:

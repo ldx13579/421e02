@@ -20,6 +20,7 @@ def create_app(config_class=Config):
     from app.routes.message import message_bp
     from app.routes.like_favorite import like_bp, favorite_bp
     from app.routes.credit import credit_bp
+    from app.routes.report import report_bp
     
     app.register_blueprint(auth_bp, url_prefix='/api/auth')
     app.register_blueprint(category_bp, url_prefix='/api/categories')
@@ -29,6 +30,7 @@ def create_app(config_class=Config):
     app.register_blueprint(like_bp, url_prefix='/api/likes')
     app.register_blueprint(favorite_bp, url_prefix='/api/favorites')
     app.register_blueprint(credit_bp, url_prefix='/api/credit')
+    app.register_blueprint(report_bp, url_prefix='/api/reports')
     
     with app.app_context():
         db.create_all()

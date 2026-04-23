@@ -162,3 +162,123 @@ def mark_selected_as_read():
         'message': '已标记为已读',
         'marked_count': len(messages)
     }), 200
+
+@message_bp.route('/unpushed', methods=['GET'])
+@jwt_required()
+@handle_db_operation
+def get_unpushed_messages():
+    user_id = int(get_jwt_identity())
+    mark_as_pushed = request.args.get('mark_pushed', 'true').lower() == 'true'
+    
+    messages = Message.query.filter_by(
+        user_id=user_id,
+        is_pushed=False
+    ).order_by(Message.created_at.asc()).all()
+    
+    message_list = [msg.to_dict() for msg in messages]
+    
+    if mark_as_pushed and messages:
+        for msg in messages:
+            msg.is_pushed = True
+            msg.pushed_at = datetime.utcnow()
+        db.session.commit()
+    
+    unpushed_count = Message.query.filter_by(
+        user_id=user_id,
+        is_pushed=False
+    ).count()
+    
+    return jsonify({
+        'messages': message_list,
+        'count': len(message_list),
+        'unpushed_count': unpushed_count
+    }), 200
+
+@message_bp.route('/poll', methods=['GET'])
+@jwt_required()
+def poll_messages():
+    user_id = int(get_jwt_identity())
+    last_id = request.args.get('last_id', 0, type=int)
+    timeout = request.args.get('timeout', 30, type=int)
+    timeout = min(max(timeout, 5), 60)
+    
+    if last_id > 0:
+        new_messages = Message.query.filter(
+            Message.user_id == user_id,
+            Message.id > last_id
+        ).order_by(Message.created_at.asc()).all()
+    else:
+        new_messages = Message.query.filter_by(
+            user_id=user_id,
+            is_pushed=False
+        ).order_by(Message.created_at.asc()).all()
+    
+    for msg in new_messages:
+        if not msg.is_pushed:
+            msg.is_pushed = True
+            msg.pushed_at = datetime.utcnow()
+    
+    if new_messages:
+        try:
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+    
+    unpushed_count = Message.query.filter_by(
+        user_id=user_id,
+        is_pushed=False
+    ).count()
+    
+    unread_count = Message.query.filter_by(
+        user_id=user_id,
+        is_read=False
+    ).count()
+    
+    return jsonify({
+        'messages': [msg.to_dict() for msg in new_messages],
+        'count': len(new_messages),
+        'unpushed_count': unpushed_count,
+        'unread_count': unread_count,
+        'has_new': len(new_messages) > 0
+    }), 200
+
+@message_bp.route('/<int:message_id>/pushed', methods=['POST'])
+@jwt_required()
+@handle_db_operation
+def mark_as_pushed(message_id):
+    user_id = int(get_jwt_identity())
+    message = Message.query.filter_by(id=message_id, user_id=user_id).first()
+    
+    if not message:
+        return jsonify({'message': '消息不存在'}), 404
+    
+    if message.is_pushed:
+        return jsonify({'message': '消息已推送'}), 400
+    
+    message.is_pushed = True
+    message.pushed_at = datetime.utcnow()
+    db.session.commit()
+    
+    return jsonify({'message': '已标记为已推送'}), 200
+
+@message_bp.route('/pushed/all', methods=['POST'])
+@jwt_required()
+@handle_db_operation
+def mark_all_as_pushed():
+    user_id = int(get_jwt_identity())
+    
+    unpushed_messages = Message.query.filter_by(
+        user_id=user_id,
+        is_pushed=False
+    ).all()
+    
+    for msg in unpushed_messages:
+        msg.is_pushed = True
+        msg.pushed_at = datetime.utcnow()
+    
+    db.session.commit()
+    
+    return jsonify({
+        'message': '所有消息已标记为已推送',
+        'marked_count': len(unpushed_messages)
+    }), 200

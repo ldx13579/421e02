@@ -1,17 +1,19 @@
 from flask import Blueprint, request, jsonify
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from app import db
-from app.models import Claim, LostItem, User
-from app.utils import handle_db_operation
+from app.models import Claim, LostItem, User, CreditRecord, Report, REPORT_TYPES, REPORT_TARGET_TYPES
+from app.utils import handle_db_operation, check_claim_rate_limit
 from app.services.message_service import MessageService
 from app.services.credit_service import CreditService
-from datetime import datetime
+from datetime import datetime, timedelta
+from sqlalchemy import and_
 
 claim_bp = Blueprint('claim', __name__)
 
 ALLOWED_CLAIM_STATUSES = ['pending', 'approved', 'rejected']
 ALLOWED_SORT_FIELDS = ['id', 'created_at', 'updated_at', 'status']
 ALLOWED_SORT_ORDERS = ['asc', 'desc']
+CLAIM_COOLDOWN_HOURS = 24
 
 @claim_bp.route('', methods=['POST'])
 @jwt_required()
@@ -19,6 +21,10 @@ ALLOWED_SORT_ORDERS = ['asc', 'desc']
 def submit_claim():
     user_id = int(get_jwt_identity())
     data = request.get_json()
+    
+    rate_ok, rate_msg = check_claim_rate_limit(user_id)
+    if not rate_ok:
+        return jsonify({'message': rate_msg}), 429
     
     if not data or not data.get('item_id'):
         return jsonify({'message': '缺少必要的字段'}), 400
@@ -32,14 +38,41 @@ def submit_claim():
     if item.publisher_id == user_id:
         return jsonify({'message': '不能认领自己发布的物品'}), 400
     
-    existing_claim = Claim.query.filter_by(
+    all_claims = Claim.query.filter_by(
         item_id=item_id,
-        claimant_id=user_id,
-        is_deleted=False
-    ).first()
+        claimant_id=user_id
+    ).all()
     
-    if existing_claim:
-        return jsonify({'message': '您已提交过认领申请'}), 400
+    if all_claims:
+        pending_claim = next((c for c in all_claims if not c.is_deleted and c.status == 'pending'), None)
+        if pending_claim:
+            return jsonify({'message': '您已有待处理的认领申请'}), 400
+        
+        approved_claim = next((c for c in all_claims if not c.is_deleted and c.status == 'approved'), None)
+        if approved_claim:
+            return jsonify({'message': '您已成功认领过此物品，不能再次申请'}), 400
+        
+        rejected_claims = [c for c in all_claims if not c.is_deleted and c.status == 'rejected']
+        if rejected_claims:
+            latest_rejected = max(rejected_claims, key=lambda x: x.reviewed_at or x.created_at)
+            if latest_rejected.reviewed_at:
+                cooldown_end = latest_rejected.reviewed_at + timedelta(hours=CLAIM_COOLDOWN_HOURS)
+                if datetime.utcnow() < cooldown_end:
+                    remaining_hours = int((cooldown_end - datetime.utcnow()).total_seconds() / 3600) + 1
+                    return jsonify({
+                        'message': f'您的申请已被拒绝，请等待 {remaining_hours} 小时后再提交申请'
+                    }), 400
+        
+        cancelled_claims = [c for c in all_claims if c.is_deleted]
+        if cancelled_claims:
+            latest_cancelled = max(cancelled_claims, key=lambda x: x.deleted_at or x.created_at)
+            if latest_cancelled.deleted_at:
+                cooldown_end = latest_cancelled.deleted_at + timedelta(hours=CLAIM_COOLDOWN_HOURS)
+                if datetime.utcnow() < cooldown_end:
+                    remaining_hours = int((cooldown_end - datetime.utcnow()).total_seconds() / 3600) + 1
+                    return jsonify({
+                        'message': f'您已取消过申请，请等待 {remaining_hours} 小时后再提交申请'
+                    }), 400
     
     pending_claims = Claim.query.filter_by(
         item_id=item_id,
@@ -71,7 +104,8 @@ def submit_claim():
     return jsonify({
         'message': '认领申请提交成功',
         'claim': claim.to_dict(),
-        'pending_claims_count': pending_claims + 1
+        'pending_claims_count': pending_claims + 1,
+        'cooldown_hours': CLAIM_COOLDOWN_HOURS
     }), 201
 
 @claim_bp.route('/my', methods=['GET'])
@@ -269,6 +303,10 @@ def cancel_claim(claim_id):
     
     db.session.commit()
     
+    claimant = User.query.get(user_id)
+    if claimant:
+        CreditService.update_credit_score(claimant, 'cancel_claim', 'claim', claim.id)
+    
     return jsonify({'message': '认领申请已取消'}), 200
 
 @claim_bp.route('/item/<int:item_id>', methods=['GET'])
@@ -316,3 +354,51 @@ def get_item_claims(item_id):
         'current_page': page,
         'per_page': per_page
     }), 200
+
+@claim_bp.route('/<int:claim_id>/report', methods=['POST'])
+@jwt_required()
+@handle_db_operation
+def report_claim(claim_id):
+    user_id = int(get_jwt_identity())
+    data = request.get_json()
+    
+    if not data or not data.get('report_type') or not data.get('description'):
+        return jsonify({'message': '缺少必要的字段'}), 400
+    
+    report_type = data.get('report_type')
+    if report_type not in REPORT_TYPES:
+        return jsonify({'message': f'无效的举报类型，可用类型: {REPORT_TYPES}'}), 400
+    
+    claim = Claim.query.filter_by(id=claim_id, is_deleted=False).first()
+    
+    if not claim:
+        return jsonify({'message': '认领申请不存在'}), 404
+    
+    if claim.claimant_id == user_id:
+        return jsonify({'message': '不能举报自己的认领申请'}), 400
+    
+    existing_report = Report.query.filter_by(
+        reporter_id=user_id,
+        target_type='claim',
+        target_id=claim_id
+    ).first()
+    
+    if existing_report:
+        return jsonify({'message': '您已举报过此认领申请'}), 400
+    
+    report = Report(
+        reporter_id=user_id,
+        target_type='claim',
+        target_id=claim_id,
+        report_type=report_type,
+        description=data.get('description'),
+        status='pending'
+    )
+    
+    db.session.add(report)
+    db.session.commit()
+    
+    return jsonify({
+        'message': '举报已提交，等待审核',
+        'report': report.to_dict()
+    }), 201
