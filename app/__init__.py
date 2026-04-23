@@ -16,10 +16,19 @@ def create_app(config_class=Config):
     from app.routes.auth import auth_bp
     from app.routes.category import category_bp
     from app.routes.lost_item import lost_item_bp
+    from app.routes.claim import claim_bp
+    from app.routes.message import message_bp
+    from app.routes.like_favorite import like_bp, favorite_bp
+    from app.routes.credit import credit_bp
     
     app.register_blueprint(auth_bp, url_prefix='/api/auth')
     app.register_blueprint(category_bp, url_prefix='/api/categories')
     app.register_blueprint(lost_item_bp, url_prefix='/api/items')
+    app.register_blueprint(claim_bp, url_prefix='/api/claims')
+    app.register_blueprint(message_bp, url_prefix='/api/messages')
+    app.register_blueprint(like_bp, url_prefix='/api/likes')
+    app.register_blueprint(favorite_bp, url_prefix='/api/favorites')
+    app.register_blueprint(credit_bp, url_prefix='/api/credit')
     
     with app.app_context():
         db.create_all()
